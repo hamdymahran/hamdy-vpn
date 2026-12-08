@@ -28,7 +28,11 @@ if [[ "$ROLE" == "node" && -z "${2:-}" ]]; then echo "اكتب IP السيرفر
 echo ">> تثبيت الحزم..."
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -y
-apt-get install -y wireguard iptables python3-venv curl ufw
+apt-get install -y wireguard iptables python3-venv curl
+# ufw conflicts with Oracle's iptables-persistent, so install it only elsewhere
+if ! { [[ -f /etc/iptables/rules.v4 ]] && grep -q "REJECT" /etc/iptables/rules.v4; }; then
+  apt-get install -y ufw
+fi
 
 PUBLIC_IP=$(curl -4 -s --max-time 10 https://api.ipify.org || hostname -I | awk '{print $1}')
 NET_IF=$(ip -4 route show default | awk '{print $5; exit}')
@@ -95,14 +99,40 @@ WantedBy=multi-user.target
 EOF
 
 # ---------- firewall ----------
-sed -i 's/^DEFAULT_FORWARD_POLICY=.*/DEFAULT_FORWARD_POLICY="ACCEPT"/' /etc/default/ufw
-ufw allow 22/tcp
-ufw allow $WG_PORT/udp
+# Oracle Cloud Ubuntu images ship iptables REJECT rules (iptables-persistent) and must not use ufw.
+ORACLE=0
+if [[ -f /etc/iptables/rules.v4 ]] && grep -q "REJECT" /etc/iptables/rules.v4; then ORACLE=1; fi
+open_port() {  # open_port PORT PROTO [SOURCE_IP]
+  if [[ $ORACLE == 1 ]]; then
+    if [[ -n "${3:-}" ]]; then iptables -I INPUT 1 -s "$3" -p "$2" --dport "$1" -j ACCEPT
+    else iptables -I INPUT 1 -p "$2" --dport "$1" -j ACCEPT; fi
+  else
+    if [[ -n "${3:-}" ]]; then ufw allow from "$3" to any port "$1" proto "$2"
+    else ufw allow "$1/$2"; fi
+  fi
+}
+fw_enable() {
+  if [[ $ORACLE == 1 ]]; then
+    iptables -I FORWARD 1 -i wg0 -j ACCEPT
+    iptables -I FORWARD 1 -o wg0 -j ACCEPT
+    netfilter-persistent save
+  else
+    ufw --force enable
+  fi
+}
+if [[ $ORACLE == 1 ]]; then
+  echo ">> Oracle Cloud detected: using iptables instead of ufw"
+  apt-get install -y iptables-persistent netfilter-persistent
+else
+  sed -i 's/^DEFAULT_FORWARD_POLICY=.*/DEFAULT_FORWARD_POLICY="ACCEPT"/' /etc/default/ufw
+  ufw allow 22/tcp
+fi
+open_port $WG_PORT udp
 
 if [[ "$ROLE" == "node" ]]; then
   MAIN_IP="$2"
-  ufw allow from "$MAIN_IP" to any port $AGENT_PORT proto tcp
-  ufw --force enable
+  open_port $AGENT_PORT tcp "$MAIN_IP"
+  fw_enable
   systemctl daemon-reload
   systemctl enable --now hmvpn-agent
   systemctl restart hmvpn-agent
@@ -152,15 +182,15 @@ if [[ -n "$DOMAIN" ]]; then
   reverse_proxy 127.0.0.1:$API_PORT
 }" > /etc/caddy/Caddyfile
   systemctl restart caddy
-  ufw allow 80/tcp
-  ufw allow 443/tcp
+  open_port 80 tcp
+  open_port 443 tcp
   sed -i "s/--host 0.0.0.0/--host 127.0.0.1/" /etc/systemd/system/hmvpn-api.service
   API_URL="https://$DOMAIN"
 else
-  ufw allow $API_PORT/tcp
+  open_port $API_PORT tcp
   API_URL="http://$PUBLIC_IP:$API_PORT"
 fi
-ufw --force enable
+fw_enable
 
 systemctl daemon-reload
 systemctl enable --now hmvpn-agent hmvpn-api
